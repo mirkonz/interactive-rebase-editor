@@ -8,9 +8,14 @@ media/**
 scripts/**
 src/**
 test/**
+logo.svg
+*.svg
+**/*.svg
+resources/icon.svg
 tsconfig.json
 package-lock.json
 node_modules/**
 !dist/**
 !README.md
 !LICENSE.txt
+!resources/icon.png

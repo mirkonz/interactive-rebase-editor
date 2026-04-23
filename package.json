@@ -4,14 +4,27 @@
   "description": "VS Code interactive rebase editing with a Git Graph-inspired table UI.",
   "version": "0.0.1",
   "publisher": "mirkonz",
-  "private": true,
   "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mirkonz/interactive-rebase-editor.git"
+  },
+  "homepage": "https://github.com/mirkonz/interactive-rebase-editor#readme",
+  "bugs": {
+    "url": "https://github.com/mirkonz/interactive-rebase-editor/issues"
+  },
   "icon": "resources/icon.png",
   "engines": {
     "vscode": "^1.90.0"
   },
   "categories": [
     "Source Control"
+  ],
+  "keywords": [
+    "git",
+    "rebase",
+    "interactive rebase",
+    "git graph"
   ],
   "activationEvents": [
     "onStartupFinished",
