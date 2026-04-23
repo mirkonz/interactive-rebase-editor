@@ -1,0 +1,16 @@
+.git/**
+.github/**
+.openclaw/**
+.tmp/**
+artifacts/**
+docs/**
+media/**
+scripts/**
+src/**
+test/**
+tsconfig.json
+package-lock.json
+node_modules/**
+!dist/**
+!README.md
+!LICENSE.txt

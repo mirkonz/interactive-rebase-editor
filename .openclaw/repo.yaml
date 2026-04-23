@@ -1,0 +1,33 @@
+version: 1
+repoId: interactive-rebase-editor
+displayName: Interactive Rebase Editor
+linkedProjectIds:
+  - proj_interactive_rebase_editor
+docEntryPoints:
+  - README.md
+  - docs/architecture.md
+  - docs/dev.md
+safeWriteRoots:
+  - src
+  - media
+  - scripts
+  - test
+  - docs
+  - .vscode
+  - .vscodeignore
+  - .gitignore
+  - LICENSE.txt
+  - README.md
+  - package.json
+  - package-lock.json
+  - tsconfig.json
+artifactRoots:
+  - artifacts
+  - dist
+  - out
+  - node_modules
+  - .vscode-test
+notes:
+  - Single-purpose VS Code extension focused on interactive rebase editing.
+  - Visual compatibility target is Git Graph; workflow reference target is GitLens interactive rebase.
+  - Current MVP avoids raw Git text editors on the happy path by turning `reword` into an `edit` stop and amending the message inside the same UI before continue.

@@ -1,0 +1,50 @@
+{
+  "name": "interactive-rebase-editor",
+  "displayName": "Interactive Rebase Editor",
+  "description": "Focused VS Code extension for interactive rebase planning, editing, and same-UI commit rewording.",
+  "version": "0.0.1",
+  "publisher": "mirkonz",
+  "private": true,
+  "license": "UNLICENSED",
+  "icon": "resources/icon.png",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Source Control"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:interactiveRebaseEditor.start",
+    "onCommand:interactiveRebaseEditor.openActive"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "interactiveRebaseEditor.start",
+        "title": "Interactive Rebase Editor: Start Rebase"
+      },
+      {
+        "command": "interactiveRebaseEditor.openActive",
+        "title": "Interactive Rebase Editor: Open Active Rebase"
+      }
+    ]
+  },
+  "scripts": {
+    "clean": "rm -rf dist .tmp artifacts node_modules/.vite",
+    "lint": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run ./test/rebaseTodo.test.ts",
+    "build": "node ./scripts/build.mjs",
+    "build:vsix": "node ./scripts/build-vsix.mjs",
+    "smoke:fixture": "node ./scripts/create-smoke-fixture.mjs",
+    "watch": "tsc -w -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.6.2",
+    "@types/node": "^22.14.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}
