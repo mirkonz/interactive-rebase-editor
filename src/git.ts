@@ -10,6 +10,7 @@ import { analyzeRebaseTodo, parseRebaseTodo, serializeRebaseTodo } from "./rebas
 import { clearSession, loadSession, saveSession } from "./sessionStore";
 import {
   CommitDetails,
+  GitEditorIntegrationStatus,
   RebasePlanEntry,
   RebaseSession,
   RebaseState,
@@ -33,6 +34,31 @@ export class GitError extends Error {
 }
 
 export class GitService {
+  async getGitEditorIntegrationStatus(repoRoot?: string): Promise<GitEditorIntegrationStatus> {
+    const cwd = repoRoot ?? process.cwd();
+    const cliCommand = preferredVsCodeCliCommand();
+    const coreEditor = await this.readGitConfig(cwd, ["config", "--get", "core.editor"]);
+    const sequenceEditor = await this.readGitConfig(cwd, ["config", "--get", "sequence.editor"]);
+    const coreEditorMatches = matchesVsCodeEditor(coreEditor);
+    const sequenceEditorMatches = sequenceEditor === undefined ? coreEditorMatches : matchesVsCodeEditor(sequenceEditor);
+
+    return {
+      coreEditor,
+      sequenceEditor,
+      coreEditorMatches,
+      sequenceEditorMatches,
+      fullyConfigured: coreEditorMatches && sequenceEditorMatches,
+      cliCommand,
+      cliAvailable: await this.isCommandAvailable(cliCommand)
+    };
+  }
+
+  async configureGitEditors(cliCommand: string): Promise<void> {
+    const cwd = process.cwd();
+    await this.runGit(cwd, ["config", "--global", "core.editor", cliCommand]);
+    await this.runGit(cwd, ["config", "--global", "sequence.editor", cliCommand]);
+  }
+
   async resolveRepoContext(): Promise<RepoContext> {
     const candidates = new Set<string>();
 
@@ -107,55 +133,20 @@ export class GitService {
       throw new Error("No active rebase session found for this repository.");
     }
 
-    if (rebaseState.mode !== "rebase-merge" || !rebaseState.todoPath) {
-      throw new Error("An active rebase exists, but its state cannot be attached safely yet.");
+    return this.createAttachedSession(repo, rebaseState);
+  }
+
+  async reloadActiveSessionFromRepo(repoRoot: string): Promise<RebaseSession | undefined> {
+    const repo = await this.resolveRepoContextFromRoot(repoRoot);
+    const rebaseState = await this.getRebaseState(repo);
+    if (!rebaseState.active) {
+      return undefined;
     }
 
-    const todoContent = await readFile(rebaseState.todoPath, "utf8");
-    const todoAnalysis = analyzeRebaseTodo(todoContent);
-    const parsed = todoAnalysis.entries;
-    const details = await this.getCommitDetails(repo.repoRoot, parsed.map((line) => line.sha));
-    const editDisabledReason =
-      todoAnalysis.unsupportedCommands.length > 0
-        ? `Inline editing is disabled because this todo contains merge-aware Git commands: ${todoAnalysis.unsupportedCommands.join(", ")}.`
-        : undefined;
-
-    const plan: RebasePlanEntry[] = parsed.map((line, index) => {
-      const commit = findCommitDetails(details, line.sha);
-      return {
-        ...(commit ?? {
-          sha: line.sha,
-          shortSha: line.sha.slice(0, 8),
-          authorName: "Unknown",
-          authoredAt: "",
-          subject: line.subject,
-          body: "",
-          parentCount: 1
-        }),
-        action: line.action,
-        originalIndex: index,
-        messageDraft: commit ? fullMessage(commit) : line.subject,
-        rewordDone: false,
-        readOnly: editDisabledReason ? true : undefined
-      };
-    });
-
-    return {
-      id: randomUUID(),
-      repoRoot: repo.repoRoot,
-      gitDir: repo.gitDir,
-      branchName: repo.branchName,
-      upstreamRef: rebaseState.onto ?? "unknown",
-      todoFileName: rebaseState.todoPath ? path.basename(rebaseState.todoPath) : "git-rebase-todo",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      phase: rebaseState.hasConflicts ? "conflicted" : "paused",
-      currentSha: rebaseState.currentSha,
-      plan,
-      unmanaged: true,
-      reorderDisabledReason: editDisabledReason,
-      editDisabledReason
-    };
+    const stored = await loadSession(repo.gitDir);
+    const attached = await this.createAttachedSession(repo, rebaseState, stored);
+    await this.saveSession(attached);
+    return attached;
   }
 
   async saveSession(session: RebaseSession): Promise<void> {
@@ -267,17 +258,6 @@ export class GitService {
 
     await this.saveSession(refreshed);
     return refreshed;
-  }
-
-  async resetSessionToGit(session: RebaseSession): Promise<RebaseSession> {
-    const repo = await this.resolveRepoContextFromRoot(session.repoRoot);
-
-    if (session.phase === "planning") {
-      return this.buildPlanningSession(repo, session.upstreamRef);
-    }
-
-    await clearSession(repo.gitDir);
-    return this.loadOrAttachActiveSession(repo);
   }
 
   async getRebaseState(repo: RepoContext): Promise<RebaseState> {
@@ -427,6 +407,90 @@ export class GitService {
       );
     }
   }
+
+  private async readGitConfig(cwd: string, args: string[]): Promise<string | undefined> {
+    try {
+      const value = await this.runGit(cwd, args);
+      const trimmed = value.trim();
+      return trimmed.length > 0 ? trimmed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async isCommandAvailable(commandLine: string): Promise<boolean> {
+    const binary = commandLine.trim().split(/\s+/u)[0];
+    if (!binary) {
+      return false;
+    }
+
+    try {
+      await execFileAsync(binary, ["--version"], {
+        env: process.env,
+        maxBuffer: 1024 * 1024
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async createAttachedSession(
+    repo: RepoContext,
+    rebaseState: RebaseState,
+    stored?: RebaseSession
+  ): Promise<RebaseSession> {
+    if (rebaseState.mode !== "rebase-merge" || !rebaseState.todoPath) {
+      throw new Error("An active rebase exists, but its state cannot be attached safely yet.");
+    }
+
+    const todoContent = await readFile(rebaseState.todoPath, "utf8");
+    const todoAnalysis = analyzeRebaseTodo(todoContent);
+    const parsed = todoAnalysis.entries;
+    const details = await this.getCommitDetails(repo.repoRoot, parsed.map((line) => line.sha));
+    const editDisabledReason =
+      todoAnalysis.unsupportedCommands.length > 0
+        ? `Inline editing is disabled because this todo contains merge-aware Git commands: ${todoAnalysis.unsupportedCommands.join(", ")}.`
+        : undefined;
+
+    const plan: RebasePlanEntry[] = parsed.map((line, index) => {
+      const commit = findCommitDetails(details, line.sha);
+      const previousEntry = stored?.plan.find((entry) => entry.sha === (commit?.sha ?? line.sha));
+      return {
+        ...(commit ?? {
+          sha: line.sha,
+          shortSha: line.sha.slice(0, 8),
+          authorName: "Unknown",
+          authoredAt: "",
+          subject: line.subject,
+          body: "",
+          parentCount: 1
+        }),
+        action: line.action,
+        originalIndex: index,
+        messageDraft: previousEntry?.messageDraft ?? (commit ? fullMessage(commit) : line.subject),
+        rewordDone: previousEntry?.rewordDone ?? false,
+        readOnly: editDisabledReason ? true : undefined
+      };
+    });
+
+    return {
+      id: stored?.id ?? randomUUID(),
+      repoRoot: repo.repoRoot,
+      gitDir: repo.gitDir,
+      branchName: repo.branchName,
+      upstreamRef: stored?.upstreamRef ?? rebaseState.onto ?? "unknown",
+      todoFileName: rebaseState.todoPath ? path.basename(rebaseState.todoPath) : "git-rebase-todo",
+      createdAt: stored?.createdAt ?? new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      phase: rebaseState.hasConflicts ? "conflicted" : "paused",
+      currentSha: rebaseState.currentSha,
+      plan,
+      unmanaged: true,
+      reorderDisabledReason: editDisabledReason,
+      editDisabledReason
+    };
+  }
 }
 
 function parseCommitList(output: string): CommitDetails[] {
@@ -493,4 +557,23 @@ async function firstNonEmpty(paths: string[]): Promise<string | undefined> {
 
 function escapeDoubleQuotes(value: string): string {
   return value.replace(/"/gu, "\\\"");
+}
+
+function preferredVsCodeCliCommand(): string {
+  return vscode.env.appName.toLowerCase().includes("insiders") ? "code-insiders --wait" : "code --wait";
+}
+
+function matchesVsCodeEditor(value: string | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+
+  const normalized = value.toLowerCase();
+  const hasWait = normalized.includes("--wait");
+  const mentionsVsCode =
+    normalized.includes("code") ||
+    normalized.includes("visual studio code") ||
+    normalized.includes("code-insiders");
+
+  return hasWait && mentionsVsCode;
 }

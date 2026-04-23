@@ -76,4 +76,15 @@ export interface WebviewState {
   canAbort: boolean;
   isActiveRebase: boolean;
   currentRewordSha?: string;
+  reverseCommitOrder: boolean;
+}
+
+export interface GitEditorIntegrationStatus {
+  coreEditor?: string;
+  sequenceEditor?: string;
+  coreEditorMatches: boolean;
+  sequenceEditorMatches: boolean;
+  fullyConfigured: boolean;
+  cliCommand: string;
+  cliAvailable: boolean;
 }

@@ -3,9 +3,10 @@ const vscode = acquireVsCodeApi();
 const state = {
   view: undefined,
   expandedSha: undefined,
-  focusedEditor: undefined,
-  pendingPlanSync: undefined,
-  drag: undefined
+  drag: undefined,
+  baselinePlan: [],
+  draftPlan: [],
+  undoStack: []
 };
 
 window.addEventListener("message", (event) => {
@@ -14,8 +15,10 @@ window.addEventListener("message", (event) => {
     return;
   }
 
-  captureFocusedEditor();
   state.view = message.state;
+  state.baselinePlan = clonePlan(message.state.session.plan);
+  state.draftPlan = clonePlan(message.state.session.plan);
+  state.undoStack = [];
   const currentRewordSha = state.view.currentRewordSha;
   if (currentRewordSha) {
     state.expandedSha = currentRewordSha;
@@ -37,13 +40,12 @@ function render() {
   }
 
   app.innerHTML = "";
-  app.appendChild(renderShell(state.view.session));
-  restoreFocusedEditor();
+  app.appendChild(renderShell(currentSessionView()));
 }
 
 function renderShell(session) {
   const shell = document.createElement("div");
-  shell.className = "shell";
+  shell.className = `shell${usesReverseCommitOrder() ? " reverse-order" : ""}`;
   shell.appendChild(renderHeader(session));
   shell.appendChild(renderTable(session));
   return shell;
@@ -52,7 +54,8 @@ function renderShell(session) {
 function renderHeader(session) {
   const header = document.createElement("header");
   header.className = "header";
-  const issues = state.view.validationIssues ?? [];
+  const hasChanges = hasDraftChanges();
+  const canContinue = hasChanges && validateDraftPlan(state.draftPlan, session.reorderDisabledReason).length === 0;
 
   const titleBlock = document.createElement("div");
   titleBlock.className = "title-block";
@@ -74,43 +77,38 @@ function renderHeader(session) {
   const phase = document.createElement("div");
   phase.className = "status-chip";
   phase.textContent = formatPhase(session);
-
-  const validation = document.createElement("div");
-  validation.className = `validation-status${issues.length === 0 ? " valid" : " invalid"}`;
-  validation.textContent = issues.length === 0 ? "Plan is valid" : issues[0];
-
   metaRow.appendChild(phase);
-  metaRow.appendChild(validation);
 
   const actions = document.createElement("div");
   actions.className = "toolbar";
-  actions.appendChild(toolbarButton("Sync", "secondary", () => {
-    vscode.postMessage({ type: "refresh" });
-  }, "Reload rebase state from Git without discarding your current editor edits."));
+  actions.appendChild(toolbarButton("Abort", "danger", () => {
+    vscode.postMessage({ type: "abort" });
+  }, session.phase === "planning"
+    ? "Discard this rebase plan and close the editor."
+    : "Abort the active rebase and restore the branch to its pre-rebase state.", false));
   actions.appendChild(toolbarButton("Reset", "secondary", () => {
-    flushPlanSync();
+    if (!window.confirm("Discard local changes and reset this editor to the latest rebase state?")) {
+      return;
+    }
+
+    resetDraftPlan();
     vscode.postMessage({ type: "reset" });
-  }, "Discard local edits in this UI and rebuild the plan from the current Git rebase state."));
+  }, "Discard local changes and reset this editor to the latest rebase state.", !hasChanges));
+  actions.appendChild(toolbarButton("Undo", "secondary", () => {
+    undoDraftChange();
+  }, "Undo the most recent local change in this editor.", state.undoStack.length === 0));
+  actions.appendChild(toolbarButton("Continue", "primary", () => {
+    flushPlanSync();
+    const payload = { plan: serializedPlan() };
+    if (session.phase === "planning") {
+      vscode.postMessage({ type: "start", ...payload });
+      return;
+    }
 
-  if (state.view.canStart) {
-    actions.appendChild(toolbarButton("Start Rebase", "primary", () => {
-      flushPlanSync();
-      vscode.postMessage({ type: "start", plan: serializedPlan() });
-    }, "Start the interactive rebase using the current plan shown in this table."));
-  }
-
-  if (state.view.canContinue) {
-    actions.appendChild(toolbarButton("Continue", "primary", () => {
-      flushPlanSync();
-      vscode.postMessage({ type: "continue", plan: serializedPlan() });
-    }, "Continue the active rebase, applying any edits currently shown here."));
-  }
-
-  if (state.view.canAbort) {
-    actions.appendChild(toolbarButton("Abort", "danger", () => {
-      vscode.postMessage({ type: "abort" });
-    }, "Abort the active rebase and restore the branch to its pre-rebase state."));
-  }
+    vscode.postMessage({ type: "continue", ...payload });
+  }, session.phase === "planning"
+    ? "Start the interactive rebase using the current edited plan."
+    : "Continue the active rebase using the current edited plan.", !canContinue));
 
   header.appendChild(titleBlock);
   controls.appendChild(metaRow);
@@ -132,7 +130,7 @@ function renderTable(session) {
   }
 
   const table = document.createElement("div");
-  table.className = "rebase-table";
+  table.className = `rebase-table${usesReverseCommitOrder() ? " reverse-order" : ""}`;
 
   const headerRow = document.createElement("div");
   headerRow.className = "table-row table-header";
@@ -146,7 +144,7 @@ function renderTable(session) {
   `;
   table.appendChild(headerRow);
 
-  session.plan.forEach((entry, index) => {
+  visiblePlan(session).forEach((entry, index) => {
     table.appendChild(renderEntryRow(session, entry, index));
   });
 
@@ -201,9 +199,10 @@ function renderEntryRow(session, entry, index) {
   actionBadge.textContent = actionLabel(entry.action);
 
   action.addEventListener("change", () => {
+    commitDraftChange();
     entry.action = action.value;
     applyActionPresentation(row, action, actionBadge, entry);
-    syncPlan();
+    render();
   });
 
   const actionMain = document.createElement("div");
@@ -219,45 +218,10 @@ function renderEntryRow(session, entry, index) {
     actionCell.appendChild(current);
   }
 
-  const editor = document.createElement("textarea");
-  editor.className = `message-editor-inline${expanded ? " expanded" : ""}`;
-  editor.rows = 1;
-  editor.value = entry.messageDraft;
-  editor.readOnly = !canEditEntry(session, entry);
-  editor.addEventListener("pointerdown", (event) => event.stopPropagation());
-  editor.addEventListener("click", (event) => event.stopPropagation());
-  editor.addEventListener("focus", () => {
-    if (state.expandedSha !== entry.sha) {
-      collapseExpandedEditor();
-      state.expandedSha = entry.sha;
-      row.classList.add("expanded");
-      editor.classList.add("expanded");
-    }
-
-    autoResizeTextarea(editor, true);
-  });
-  editor.addEventListener("blur", () => {
-    flushPlanSync();
-    state.expandedSha = undefined;
-    row.classList.remove("expanded");
-    editor.classList.remove("expanded");
-    autoResizeTextarea(editor, false);
-  });
-  editor.addEventListener("input", () => {
-    entry.messageDraft = editor.value;
-    entry.subject = firstLine(editor.value, entry.subject);
-    if (entry.action !== "drop" && entry.action !== "reword") {
-      entry.action = "reword";
-      action.value = "reword";
-      applyActionPresentation(row, action, actionBadge, entry);
-    }
-
-    autoResizeTextarea(editor, true);
-    schedulePlanSync();
-  });
-  autoResizeTextarea(editor, expanded);
-
-  details.appendChild(editor);
+  const messagePreview = document.createElement("div");
+  messagePreview.className = "message-preview";
+  messagePreview.textContent = entry.subject;
+  details.appendChild(messagePreview);
 
   const date = document.createElement("div");
   date.className = "col-date";
@@ -283,66 +247,58 @@ function renderEntryRow(session, entry, index) {
   return row;
 }
 
-function toolbarButton(label, tone, onClick, tooltip) {
+function toolbarButton(label, tone, onClick, tooltip, disabled = false) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = `toolbar-button ${tone}`;
   button.textContent = label;
   if (tooltip) {
-    button.title = tooltip;
     button.dataset.tooltip = tooltip;
     button.setAttribute("aria-label", tooltip);
   }
+  button.disabled = disabled;
   button.addEventListener("click", onClick);
   return button;
 }
 
 function serializedPlan() {
-  return state.view.session.plan.map((entry) => ({
+  return state.draftPlan.map((entry) => ({
     sha: entry.sha,
     action: entry.action,
     messageDraft: entry.messageDraft
   }));
 }
 
-function syncPlan() {
-  vscode.postMessage({ type: "planChanged", plan: serializedPlan() });
-}
-
 function schedulePlanSync() {
-  if (state.pendingPlanSync !== undefined) {
-    clearTimeout(state.pendingPlanSync);
-  }
-
-  state.pendingPlanSync = window.setTimeout(() => {
-    state.pendingPlanSync = undefined;
-    syncPlan();
-  }, 120);
+  return undefined;
 }
 
 function flushPlanSync() {
-  if (state.pendingPlanSync !== undefined) {
-    clearTimeout(state.pendingPlanSync);
-    state.pendingPlanSync = undefined;
-    syncPlan();
-  }
+  return undefined;
 }
 
 function reorderPlan(sourceSha, insertionIndex) {
-  const session = state.view.session;
+  const session = currentSessionView();
   const movable = session.plan.filter((entry) => canReorderEntry(session, entry));
   const locked = session.plan.filter((entry) => !canReorderEntry(session, entry));
-  const sourceIndex = movable.findIndex((entry) => entry.sha === sourceSha);
+  const visibleMovable = usesReverseCommitOrder() ? [...movable].reverse() : [...movable];
+  const sourceIndex = visibleMovable.findIndex((entry) => entry.sha === sourceSha);
   if (sourceIndex === -1) {
     return;
   }
 
-  const nextMovable = [...movable];
-  const [moved] = nextMovable.splice(sourceIndex, 1);
-  const boundedIndex = clamp(insertionIndex, 0, nextMovable.length);
-  nextMovable.splice(boundedIndex, 0, moved);
-  state.view.session.plan = [...locked, ...nextMovable];
-  syncPlan();
+  const nextVisibleMovable = [...visibleMovable];
+  const [moved] = nextVisibleMovable.splice(sourceIndex, 1);
+  const boundedIndex = clamp(insertionIndex, 0, nextVisibleMovable.length);
+  nextVisibleMovable.splice(boundedIndex, 0, moved);
+  const nextMovable = usesReverseCommitOrder() ? [...nextVisibleMovable].reverse() : nextVisibleMovable;
+  const nextPlan = [...locked, ...nextMovable];
+  if (samePlanOrder(session.plan, nextPlan)) {
+    return;
+  }
+
+  commitDraftChange();
+  state.draftPlan = nextPlan;
   render();
 }
 
@@ -388,8 +344,6 @@ function actionLabel(action) {
   switch (action) {
     case "pick":
       return "keep";
-    case "reword":
-      return "rewrite";
     case "edit":
       return "pause";
     case "squash":
@@ -412,10 +366,6 @@ function showsGraphArrow(action) {
 }
 
 function formatPhase(session) {
-  if (session.phase === "paused" && !session.currentSha) {
-    return "editing todo";
-  }
-
   switch (session.phase) {
     case "planning":
       return "planning";
@@ -424,7 +374,7 @@ function formatPhase(session) {
     case "paused":
       return "paused";
     case "paused_for_reword":
-      return "paused for reword";
+      return "paused";
     case "conflicted":
       return "conflicts";
     case "finished":
@@ -449,19 +399,6 @@ function formatDate(value) {
     month: "short",
     day: "2-digit"
   }).format(parsed);
-}
-
-function firstLine(value, fallback = "") {
-  const line = value.split(/\r?\n/u, 1)[0]?.trim() ?? "";
-  return line.length > 0 ? line : fallback;
-}
-
-function autoResizeTextarea(textarea, expanded) {
-  textarea.style.height = "0px";
-  const lineHeight = 20;
-  const verticalPadding = 10;
-  const targetHeight = expanded ? Math.max(textarea.scrollHeight, lineHeight * 3 + verticalPadding) : lineHeight + verticalPadding;
-  textarea.style.height = `${targetHeight}px`;
 }
 
 function canStartRowDrag(event) {
@@ -505,7 +442,7 @@ function beginRowDrag(event, row, session, sourceSha) {
     currentY: startY,
     bounds,
     rowHeight: row.getBoundingClientRect().height,
-    insertionIndex: getInsertionIndex(table, sourceSha, startY),
+    insertionIndex: 0,
     showGap: false,
     placeholder: createDragPlaceholder(row.getBoundingClientRect().height),
     preview: createDragPreview(row),
@@ -559,9 +496,7 @@ function beginRowDrag(event, row, session, sourceSha) {
     drag.preview.remove();
     stopAutoScroll();
 
-    const sourceIndex = drag.session.plan
-      .filter((entry) => canReorderEntry(drag.session, entry))
-      .findIndex((entry) => entry.sha === drag.sourceSha);
+    const sourceIndex = visibleReorderableEntries(drag.session).findIndex((entry) => entry.sha === drag.sourceSha);
     const targetIndex = drag.insertionIndex;
 
     clearDragPreview();
@@ -701,21 +636,10 @@ function createDragPreview(row) {
   const preview = row.cloneNode(true);
   preview.classList.add("drag-preview");
   preview.classList.remove("expanded", "current", "read-only");
+  if (usesReverseCommitOrder()) {
+    preview.classList.add("reverse-order-preview");
+  }
   return preview;
-}
-
-function collapseExpandedEditor() {
-  if (!state.expandedSha) {
-    return;
-  }
-
-  const expandedRow = document.querySelector(`.table-row[data-sha="${cssEscape(state.expandedSha)}"]`);
-  const expandedEditor = expandedRow?.querySelector(".message-editor-inline");
-  expandedRow?.classList.remove("expanded");
-  if (expandedEditor instanceof HTMLTextAreaElement) {
-    expandedEditor.classList.remove("expanded");
-    autoResizeTextarea(expandedEditor, false);
-  }
 }
 
 function ensureAutoScroll() {
@@ -759,56 +683,89 @@ function stopAutoScroll() {
   }
 }
 
-function getInsertionIndex(table, sourceSha, pointerY) {
-  const rows = getReorderableRows(table, sourceSha);
-  for (let index = 0; index < rows.length; index += 1) {
-    const rect = rows[index].getBoundingClientRect();
-    if (pointerY < rect.top + rect.height / 2) {
-      return index;
-    }
-  }
-
-  return rows.length;
-}
-
-function captureFocusedEditor() {
-  const active = document.activeElement;
-  if (!(active instanceof HTMLTextAreaElement)) {
-    state.focusedEditor = undefined;
-    return;
-  }
-
-  const row = active.closest(".table-row");
-  const sha = row?.dataset.sha;
-  if (!sha) {
-    state.focusedEditor = undefined;
-    return;
-  }
-
-  state.focusedEditor = {
-    sha,
-    selectionStart: active.selectionStart ?? active.value.length,
-    selectionEnd: active.selectionEnd ?? active.value.length,
-    scrollTop: active.scrollTop
+function currentSessionView() {
+  return {
+    ...state.view.session,
+    plan: state.draftPlan
   };
 }
 
-function restoreFocusedEditor() {
-  if (!state.focusedEditor) {
+function visiblePlan(session) {
+  return usesReverseCommitOrder() ? [...session.plan].reverse() : session.plan;
+}
+
+function visibleReorderableEntries(session) {
+  const movable = session.plan.filter((entry) => canReorderEntry(session, entry));
+  return usesReverseCommitOrder() ? [...movable].reverse() : movable;
+}
+
+function usesReverseCommitOrder() {
+  return Boolean(state.view?.reverseCommitOrder);
+}
+
+function clonePlan(plan) {
+  return plan.map((entry) => ({ ...entry }));
+}
+
+function hasDraftChanges() {
+  return JSON.stringify(serializedPlan()) !== JSON.stringify(state.baselinePlan.map((entry) => ({
+    sha: entry.sha,
+    action: entry.action,
+    messageDraft: entry.messageDraft
+  })));
+}
+
+function commitDraftChange() {
+  state.undoStack.push(clonePlan(state.draftPlan));
+}
+
+function resetDraftPlan() {
+  state.draftPlan = clonePlan(state.baselinePlan);
+  state.undoStack = [];
+  render();
+}
+
+function undoDraftChange() {
+  const previous = state.undoStack.pop();
+  if (!previous) {
     return;
   }
 
-  const editor = document.querySelector(`.table-row[data-sha="${cssEscape(state.focusedEditor.sha)}"] .message-editor-inline`);
-  if (!(editor instanceof HTMLTextAreaElement)) {
-    state.focusedEditor = undefined;
-    return;
+  state.draftPlan = previous;
+  render();
+}
+
+function validateDraftPlan(plan, reorderDisabledReason) {
+  const issues = [];
+  const seen = new Set();
+
+  if (plan.length === 0) {
+    issues.push("The rebase plan is empty.");
   }
 
-  editor.focus();
-  editor.selectionStart = Math.min(state.focusedEditor.selectionStart, editor.value.length);
-  editor.selectionEnd = Math.min(state.focusedEditor.selectionEnd, editor.value.length);
-  editor.scrollTop = state.focusedEditor.scrollTop;
-  autoResizeTextarea(editor, state.expandedSha === state.focusedEditor.sha);
+  for (const entry of plan) {
+    if (seen.has(entry.sha)) {
+      issues.push(`Commit ${entry.shortSha} appears more than once.`);
+    }
+    seen.add(entry.sha);
+  }
+
+  if (reorderDisabledReason) {
+    const orderChanged = plan.some((entry, index) => entry.originalIndex !== index);
+    if (orderChanged) {
+      issues.push(reorderDisabledReason);
+    }
+  }
+
+  return issues;
+}
+
+function samePlanOrder(leftPlan, rightPlan) {
+  if (leftPlan.length !== rightPlan.length) {
+    return false;
+  }
+
+  return leftPlan.every((entry, index) => entry.sha === rightPlan[index]?.sha && entry.action === rightPlan[index]?.action);
 }
 
 function cssEscape(value) {

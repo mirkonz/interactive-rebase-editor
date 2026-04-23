@@ -1,7 +1,7 @@
 {
   "name": "interactive-rebase-editor",
   "displayName": "Interactive Rebase Editor",
-  "description": "Focused VS Code extension for interactive rebase planning, editing, and same-UI commit rewording.",
+  "description": "VS Code interactive rebase editing with a Git Graph-inspired table UI.",
   "version": "0.0.1",
   "publisher": "mirkonz",
   "private": true,
@@ -16,7 +16,8 @@
   "activationEvents": [
     "onStartupFinished",
     "onCommand:interactiveRebaseEditor.start",
-    "onCommand:interactiveRebaseEditor.openActive"
+    "onCommand:interactiveRebaseEditor.openActive",
+    "onCommand:interactiveRebaseEditor.setupGitIntegration"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -28,8 +29,22 @@
       {
         "command": "interactiveRebaseEditor.openActive",
         "title": "Interactive Rebase Editor: Open Active Rebase"
+      },
+      {
+        "command": "interactiveRebaseEditor.setupGitIntegration",
+        "title": "Interactive Rebase Editor: Setup Git Integration"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Interactive Rebase Editor",
+      "properties": {
+        "interactiveRebaseEditor.reverseCommitOrder": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the interactive rebase list with the newest commit at the top."
+        }
+      }
+    }
   },
   "scripts": {
     "clean": "rm -rf dist .tmp artifacts node_modules/.vite",

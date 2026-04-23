@@ -3,14 +3,141 @@ import * as vscode from "vscode";
 
 import { GitService } from "./git";
 import { InteractiveRebasePanel } from "./panel";
-import { loadSession } from "./sessionStore";
-import { SerializedPlanEntry, RebaseSession } from "./types";
+import { clearSession, loadSession } from "./sessionStore";
+import { GitEditorIntegrationStatus, SerializedPlanEntry, RebaseSession } from "./types";
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const git = new GitService();
   let currentSession: RebaseSession | undefined;
   let interceptInFlight = false;
   const recentRebaseExecutions: Array<{ terminal: vscode.Terminal; commandLine: string; cwd?: string; at: number }> = [];
+  const setupPromptStateKey = "gitIntegrationPromptDismissedVersion";
+  const extensionVersion = String(context.extension.packageJSON.version ?? "0.0.0");
+
+  const showGitIntegrationGuide = async (status?: GitEditorIntegrationStatus): Promise<void> => {
+    const effectiveStatus = status ?? await git.getGitEditorIntegrationStatus(currentSession?.repoRoot);
+    const commandText = buildGitSetupCommands(effectiveStatus.cliCommand);
+    const currentCore = effectiveStatus.coreEditor ?? "not set";
+    const currentSequence = effectiveStatus.sequenceEditor ?? "not set";
+    const cliState = effectiveStatus.cliAvailable
+      ? `Detected VS Code CLI command: \`${effectiveStatus.cliCommand}\`.`
+      : `The preferred VS Code CLI command \`${effectiveStatus.cliCommand}\` was not found in PATH.`;
+    const content = [
+      "# Interactive Rebase Editor Setup",
+      "",
+      "This extension can take over `git-rebase-todo` and commit message files when Git is configured to open them in VS Code.",
+      "",
+      "## Current Detection",
+      "",
+      `- core.editor: \`${currentCore}\``,
+      `- sequence.editor: \`${currentSequence}\``,
+      `- VS Code CLI available: ${effectiveStatus.cliAvailable ? "yes" : "no"}`,
+      "",
+      "## Recommended Configuration",
+      "",
+      "Run these commands in a terminal:",
+      "",
+      "```sh",
+      commandText,
+      "```",
+      "",
+      "## Notes",
+      "",
+      `- ${cliState}`,
+      "- If the CLI command is not available yet, install the `code` command from VS Code first, then run the commands above again.",
+      "- After configuration, start `git rebase --interactive ...` from the terminal or use the extension command palette entry.",
+      "",
+      "## Reverse Order",
+      "",
+      "- The list defaults to newest commit first.",
+      "- Change `interactiveRebaseEditor.reverseCommitOrder` in VS Code settings if you prefer oldest commit first."
+    ].join("\n");
+
+    const document = await vscode.workspace.openTextDocument({
+      language: "markdown",
+      content
+    });
+    await vscode.window.showTextDocument(document, { preview: false });
+  };
+
+  const configureGitIntegration = async (status?: GitEditorIntegrationStatus): Promise<void> => {
+    const effectiveStatus = status ?? await git.getGitEditorIntegrationStatus(currentSession?.repoRoot);
+    if (effectiveStatus.fullyConfigured) {
+      const choice = await vscode.window.showInformationMessage("Interactive Rebase Editor Git integration is already configured.", "Open Setup Guide");
+      if (choice === "Open Setup Guide") {
+        await showGitIntegrationGuide(effectiveStatus);
+      }
+      return;
+    }
+
+    if (!effectiveStatus.cliAvailable) {
+      await showGitIntegrationGuide(effectiveStatus);
+      await vscode.window.showWarningMessage(
+        `Could not configure Git automatically because \`${effectiveStatus.cliCommand}\` is not available in PATH.`
+      );
+      return;
+    }
+
+    await git.configureGitEditors(effectiveStatus.cliCommand);
+    await context.globalState.update(setupPromptStateKey, undefined);
+    const refreshedStatus = await git.getGitEditorIntegrationStatus(currentSession?.repoRoot);
+    const choice = await vscode.window.showInformationMessage(
+      `Configured Git to use \`${refreshedStatus.cliCommand}\` for interactive rebase editing.`,
+      "Open Setup Guide"
+    );
+    if (choice === "Open Setup Guide") {
+      await showGitIntegrationGuide(refreshedStatus);
+    }
+  };
+
+  const maybePromptForGitIntegration = async (force = false): Promise<void> => {
+    if ((vscode.workspace.workspaceFolders?.length ?? 0) === 0) {
+      return;
+    }
+
+    const status = await git.getGitEditorIntegrationStatus(currentSession?.repoRoot);
+    if (status.fullyConfigured) {
+      await context.globalState.update(setupPromptStateKey, undefined);
+      if (force) {
+        const choice = await vscode.window.showInformationMessage("Interactive Rebase Editor Git integration is configured.", "Open Setup Guide");
+        if (choice === "Open Setup Guide") {
+          await showGitIntegrationGuide(status);
+        }
+      }
+      return;
+    }
+
+    if (!force) {
+      const dismissedVersion = context.globalState.get<string>(setupPromptStateKey);
+      if (dismissedVersion === extensionVersion) {
+        return;
+      }
+    }
+
+    const choice = await vscode.window.showInformationMessage(
+      "Interactive Rebase Editor works best when Git opens rebase and commit-message files in VS Code.",
+      "Configure Automatically",
+      "Open Setup Guide",
+      force ? "Cancel" : "Later"
+    );
+
+    if (choice === "Configure Automatically") {
+      await configureGitIntegration(status);
+      return;
+    }
+
+    if (choice === "Open Setup Guide") {
+      await showGitIntegrationGuide(status);
+      if (!force) {
+        await context.globalState.update(setupPromptStateKey, extensionVersion);
+      }
+      return;
+    }
+
+    if (!force) {
+      await context.globalState.update(setupPromptStateKey, extensionVersion);
+    }
+  };
 
   const maybeCloseTrackedTerminal = async (): Promise<void> => {
     if (!currentSession) {
@@ -88,6 +215,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     onAbort: async () => {
       try {
         ensureSession(currentSession);
+        if (currentSession.phase === "planning") {
+          await clearSession(currentSession.gitDir);
+          panel.close();
+          currentSession = undefined;
+          return;
+        }
+
         currentSession = await git.abortRebase(currentSession);
         panel.close();
         await maybeCloseTrackedTerminal();
@@ -96,20 +230,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         void showError(error);
       }
     },
-    onRefresh: async () => {
-      try {
-        ensureSession(currentSession);
-        currentSession = (await git.refreshSessionFromRepo(currentSession.repoRoot)) ?? currentSession;
-        panel.update(currentSession);
-      } catch (error) {
-        void showError(error);
-      }
-    },
     onReset: async () => {
       try {
         ensureSession(currentSession);
-        currentSession = await git.resetSessionToGit(currentSession);
-        await git.saveSession(currentSession);
+        if (currentSession.phase === "planning") {
+          currentSession = (await loadSession(currentSession.gitDir)) ?? currentSession;
+        } else {
+          currentSession = (await git.reloadActiveSessionFromRepo(currentSession.repoRoot))
+            ?? (await git.refreshSessionFromRepo(currentSession.repoRoot))
+            ?? currentSession;
+        }
         panel.update(currentSession);
       } catch (error) {
         void showError(error);
@@ -167,12 +297,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         currentSession = (await loadSession(repo.gitDir)) ?? currentSession;
 
         if (currentSession?.repoRoot === repo.repoRoot) {
-          currentSession = (await git.refreshSessionFromRepo(repo.repoRoot)) ?? currentSession;
+          currentSession = (await git.reloadActiveSessionFromRepo(repo.repoRoot))
+            ?? (await git.refreshSessionFromRepo(repo.repoRoot))
+            ?? currentSession;
         } else {
-          currentSession = await git.loadOrAttachActiveSession(repo);
+          currentSession = (await git.reloadActiveSessionFromRepo(repo.repoRoot)) ?? await git.loadOrAttachActiveSession(repo);
         }
 
         panel.reveal(currentSession);
+      } catch (error) {
+        void showError(error);
+      }
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("interactiveRebaseEditor.setupGitIntegration", async () => {
+      try {
+        await maybePromptForGitIntegration(true);
       } catch (error) {
         void showError(error);
       }
@@ -210,7 +352,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         return;
       }
 
-      currentSession = (await git.loadOrAttachActiveSession(repo)) ?? currentSession;
+      currentSession = (await git.reloadActiveSessionFromRepo(repo.repoRoot))
+        ?? (await git.loadOrAttachActiveSession(repo))
+        ?? currentSession;
       if (!currentSession) {
         return;
       }
@@ -247,8 +391,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         return;
       }
 
-      currentSession = (await git.refreshSessionFromRepo(currentSession.repoRoot)) ?? currentSession;
+      currentSession = (await git.reloadActiveSessionFromRepo(currentSession.repoRoot))
+        ?? (await git.refreshSessionFromRepo(currentSession.repoRoot))
+        ?? currentSession;
       panel.update(currentSession);
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("interactiveRebaseEditor.reverseCommitOrder") && currentSession) {
+        panel.update(currentSession);
+      }
     })
   );
 
@@ -283,6 +437,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   if (activeEditor) {
     void tryInterceptGitEditor(activeEditor.document);
   }
+
+  void maybePromptForGitIntegration();
 
   function removeTrackedTerminal(terminal: vscode.Terminal): void {
     const matches = recentRebaseExecutions
@@ -383,3 +539,10 @@ async function delay(ms: number): Promise<void> {
 }
 
 export function deactivate(): void {}
+
+function buildGitSetupCommands(cliCommand: string): string {
+  return [
+    `git config --global core.editor "${cliCommand}"`,
+    `git config --global sequence.editor "${cliCommand}"`
+  ].join("\n");
+}

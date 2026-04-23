@@ -8,7 +8,6 @@ export interface PanelHandlers {
   onStart(plan: SerializedPlanEntry[]): Promise<void>;
   onContinue(plan: SerializedPlanEntry[]): Promise<void>;
   onAbort(): Promise<void>;
-  onRefresh(): Promise<void>;
   onReset(): Promise<void>;
   onClosed(): Promise<void>;
 }
@@ -64,9 +63,6 @@ export class InteractiveRebasePanel {
           case "abort":
             await this.handlers.onAbort();
             break;
-          case "refresh":
-            await this.handlers.onRefresh();
-            break;
           case "reset":
             await this.handlers.onReset();
             break;
@@ -103,6 +99,7 @@ export class InteractiveRebasePanel {
   private postState(session: RebaseSession): void {
     const issues = validatePlan(session.plan, session.reorderDisabledReason);
     const currentRewordSha = planCurrentRewordSha(session.plan, session.currentSha);
+    const reverseCommitOrder = vscode.workspace.getConfiguration("interactiveRebaseEditor").get<boolean>("reverseCommitOrder", true);
     const state: WebviewState & { validationIssues: string[] } = {
       session,
       canStart: session.phase === "planning" && issues.length === 0,
@@ -110,6 +107,7 @@ export class InteractiveRebasePanel {
       canAbort: ["running", "paused", "paused_for_reword", "conflicted"].includes(session.phase),
       isActiveRebase: session.phase !== "planning" && session.phase !== "finished",
       currentRewordSha,
+      reverseCommitOrder,
       validationIssues: issues
     };
 
