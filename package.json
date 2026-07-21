@@ -69,7 +69,7 @@
     "watch": "tsc -w -p tsconfig.json"
   },
   "devDependencies": {
-    "@vscode/vsce": "^3.6.2",
+    "@vscode/vsce": "^3.9.2",
     "@types/node": "^22.14.0",
     "@types/vscode": "^1.90.0",
     "typescript": "^5.8.3",
